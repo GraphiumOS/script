@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Encrypt or re-encrypt all per-app .pk8 keys and repo_ed25519.pem in keys/apps.
+#
+# Usage: script/encrypt-app-keys [key-dir]
+
+set -euo pipefail
+
+DIR="${1:-keys/apps}"
+cd "$DIR"
+
+read -rp "Enter old app key passphrase (empty if none): " -s password
+echo
+read -rp "Enter new app key passphrase: " -s new_password
+echo
+read -rp "Confirm new app key passphrase: " -s confirm_new_password
+echo
+
+[[ "$new_password" == "$confirm_new_password" ]] || { echo "new password does not match" >&2; exit 1; }
+
+tmp="$(mktemp -d /dev/shm/encrypt-app-keys.XXXXXXXXXX)"
+trap 'rm -rf "$tmp"' EXIT
+
+export password
+export new_password
+
+shopt -s nullglob
+for pk8 in *.pk8; do
+    if [[ -n "$password" ]]; then
+        openssl pkcs8 -inform DER -in "$pk8" -passin env:password \
+            | openssl pkcs8 -topk8 -outform DER -out "$tmp/$pk8" -passout env:new_password -scrypt
+    else
+        openssl pkcs8 -topk8 -inform DER -in "$pk8" -outform DER \
+            -out "$tmp/$pk8" -passout env:new_password -scrypt
+    fi
+done
+
+if [[ -f repo_ed25519.pem ]]; then
+    if [[ -n "$password" ]]; then
+        openssl pkcs8 -topk8 -in repo_ed25519.pem -passin env:password \
+            -out "$tmp/repo_ed25519.pem" -passout env:new_password -scrypt
+    else
+        openssl pkcs8 -topk8 -in repo_ed25519.pem \
+            -out "$tmp/repo_ed25519.pem" -passout env:new_password -scrypt
+    fi
+fi
+
+unset password new_password
+mv "$tmp"/* .
+chmod 600 *.pk8 repo_ed25519.pem 2>/dev/null || true

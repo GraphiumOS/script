@@ -10,14 +10,38 @@ chrt -b -p 0 $$
 
 DEVICE=$1
 BUILD_NUMBER=$2
+TREE_ROOT="$PWD"
 
 PERSISTENT_KEY_DIR=keys/$DEVICE
+PERSISTENT_APP_KEY_DIR="$TREE_ROOT/keys/apps"
+APP_UPDATES_CONF="$TREE_ROOT/vendor/graphium/config/app_updates.conf"
 RELEASE_OUT=releases/$BUILD_NUMBER/release-$DEVICE-$BUILD_NUMBER
 
 # decrypt keys in advance for improved performance and modern algorithm support
 KEY_DIR=$(mktemp -d /dev/shm/generate-release.XXXXXXXXXX)
-trap "rm -rf \"$KEY_DIR\" && rm -f \"$PWD/$RELEASE_OUT/keys\"" EXIT
+APP_KEY_DIR=""
+_cleanup_keys() {
+    rm -rf "$KEY_DIR"
+    [[ -n "$APP_KEY_DIR" ]] && rm -rf "$APP_KEY_DIR"
+    rm -f "$TREE_ROOT/$RELEASE_OUT/keys"
+}
+trap _cleanup_keys EXIT
 cp "$PERSISTENT_KEY_DIR"/* "$KEY_DIR"
+
+GRAPHIUM_EXTRA_APKS=()
+if [[ -d "$PERSISTENT_APP_KEY_DIR" && -f "$APP_UPDATES_CONF" ]]; then
+    APP_KEY_DIR=$(mktemp -d /dev/shm/generate-release-apps.XXXXXXXXXX)
+    cp "$PERSISTENT_APP_KEY_DIR"/* "$APP_KEY_DIR"
+    "$TREE_ROOT/script/decrypt-app-keys" "$APP_KEY_DIR"
+    while IFS='|' read -r _mod _pkg _key _part _priv _disp _minos _devf; do
+        [[ -z "$_mod" || "$_mod" =~ ^[[:space:]]*# ]] && continue
+        if [[ -f "$APP_KEY_DIR/${_key}.pk8" && -f "$APP_KEY_DIR/${_key}.x509.pem" ]]; then
+            GRAPHIUM_EXTRA_APKS+=(--extra_apks "${_mod}.apk=${APP_KEY_DIR}/${_key}")
+        else
+            echo "WARNING: missing per-app key $PERSISTENT_APP_KEY_DIR/${_key}.{pk8,x509.pem} for ${_mod}" >&2
+        fi
+    done < "$APP_UPDATES_CONF"
+fi
 
 OLD_PATH="$PATH"
 export PATH="$PWD/prebuilts/build-tools/linux-x86/bin:$PATH"
@@ -172,6 +196,7 @@ sign_target_files_apks -o -d "$KEY_DIR" --avb_vbmeta_key "$KEY_DIR/avb.pem" --av
     --extra_apks com.android.wifi.apex="$KEY_DIR/releasekey" \
     --extra_apex_payload_key com.android.wifi.apex="$APEX_PAYLOAD_KEY" \
     "${STOCK_APEX_ARGS[@]}" \
+    "${GRAPHIUM_EXTRA_APKS[@]}" \
     $TARGET_FILES_INPUT $TARGET_FILES
 
 ota_from_target_files -k "$KEY_DIR/releasekey" $OTA_ARGS $TARGET_FILES \

@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Decrypt all per-app .pk8 keys and repo_ed25519.pem inside a working key directory.
+# Mirrors script/decrypt-keys semantics: honors $password if set in environment.
+#
+# Usage: script/decrypt-app-keys <key-dir>
+
+set -euo pipefail
+
+[[ $# -eq 1 ]] || { echo "usage: $0 <app-key-dir>" >&2; exit 1; }
+
+DIR="$1"
+cd "$DIR"
+
+# Detect if keys are already unencrypted (avoid prompting needlessly if unencrypted)
+sample_pk8="$(ls -1 *.pk8 2>/dev/null | head -n1 || true)"
+needs_pass=0
+if [[ -n "$sample_pk8" ]]; then
+    if ! openssl pkcs8 -topk8 -inform DER -in "$sample_pk8" -outform DER -out /dev/null -nocrypt 2>/dev/null; then
+        needs_pass=1
+    fi
+fi
+
+if [[ $needs_pass -eq 1 ]]; then
+    [[ "${password+defined}" = defined ]] || { read -rp "Enter app key passphrase: " -s password; echo; }
+else
+    password="${password:-}"
+fi
+
+tmp="$(mktemp -d /dev/shm/decrypt-app-keys.XXXXXXXXXX)"
+trap 'rm -rf "$tmp"' EXIT
+
+export password
+
+shopt -s nullglob
+for pk8 in *.pk8; do
+    if [[ $needs_pass -eq 1 && -n "$password" ]]; then
+        openssl pkcs8 -inform DER -in "$pk8" -passin env:password \
+            | openssl pkcs8 -topk8 -outform DER -out "$tmp/$pk8" -nocrypt
+    else
+        openssl pkcs8 -topk8 -inform DER -in "$pk8" -outform DER -out "$tmp/$pk8" -nocrypt
+    fi
+done
+
+if [[ -f repo_ed25519.pem ]]; then
+    if openssl pkey -in repo_ed25519.pem -noout 2>/dev/null; then
+        cp repo_ed25519.pem "$tmp/repo_ed25519.pem"
+    else
+        openssl pkcs8 -topk8 -in repo_ed25519.pem -passin env:password \
+            -out "$tmp/repo_ed25519.pem" -nocrypt
+    fi
+fi
+
+unset password
+mv "$tmp"/* .

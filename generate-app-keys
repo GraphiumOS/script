@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# Generate dedicated per-app signing keys (keys/apps/<key>.pk8 + .x509.pem) for every
+# app listed in vendor/graphium/config/app_updates.conf, plus the Signify Ed25519 repository
+# metadata signing key (keys/apps/repo_ed25519.pem + repo_signify.pub + repo_signify.keyid).
+#
+# Existing keys are NEVER overwritten unless --force is passed.
+#
+# Usage:
+#   script/generate-app-keys [--no-passphrase] [--force]
+#   APP_KEY_PASS=... script/generate-app-keys
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+CONF="$ROOT/vendor/graphium/config/app_updates.conf"
+KEY_DIR="$ROOT/keys/apps"
+APPSTORE_KEY_XML="$ROOT/packages/apps/AppStore/app/src/main/res/values/graphium_repo_key.xml"
+
+NO_PASS=0
+FORCE=0
+for arg in "$@"; do
+    case "$arg" in
+        --no-passphrase) NO_PASS=1 ;;
+        --force) FORCE=1 ;;
+        *) echo "Unknown argument: $arg" >&2; exit 1 ;;
+    esac
+done
+
+[[ -f "$CONF" ]] || { echo "Missing registry: $CONF" >&2; exit 1; }
+
+if [[ $NO_PASS -eq 1 ]]; then
+    APP_KEY_PASS=""
+elif [[ "${APP_KEY_PASS+defined}" != defined ]]; then
+    read -rp "Enter passphrase for app keys (empty for unencrypted): " -s APP_KEY_PASS
+    echo
+    if [[ -n "$APP_KEY_PASS" ]]; then
+        read -rp "Confirm passphrase: " -s confirm
+        echo
+        [[ "$APP_KEY_PASS" == "$confirm" ]] || { echo "Passphrases do not match" >&2; exit 1; }
+    fi
+fi
+
+mkdir -p "$KEY_DIR"
+chmod 700 "$KEY_DIR"
+
+generate_apk_key() {
+    local key_name="$1"
+    local subj="/CN=GraphiumOS Apps ($key_name)/"
+    local pk8="$KEY_DIR/$key_name.pk8"
+    local cert="$KEY_DIR/$key_name.x509.pem"
+
+    if [[ -f "$pk8" && -f "$cert" && $FORCE -eq 0 ]]; then
+        echo "  [keep] $key_name"
+        return
+    fi
+
+    echo "  [gen]  $key_name (RSA-4096)"
+    local tmp_pem
+    tmp_pem="$(mktemp /dev/shm/appkey.XXXXXXXXXX)"
+    trap 'rm -f "$tmp_pem"' RETURN
+
+    openssl genrsa 4096 2>/dev/null > "$tmp_pem"
+    openssl req -new -x509 -sha256 -key "$tmp_pem" -out "$cert" -days 10000 -subj "$subj"
+    if [[ -n "$APP_KEY_PASS" ]]; then
+        password="$APP_KEY_PASS" openssl pkcs8 -topk8 -in "$tmp_pem" -outform DER \
+            -out "$pk8" -passout env:password -scrypt
+    else
+        openssl pkcs8 -topk8 -in "$tmp_pem" -outform DER -out "$pk8" -nocrypt
+    fi
+    chmod 600 "$pk8"
+    chmod 644 "$cert"
+    rm -f "$tmp_pem"
+}
+
+echo "Generating per-app signing keys in $KEY_DIR..."
+while IFS='|' read -r module pkg key_name partition priv display min_os dev_filter; do
+    [[ -z "$module" || "$module" =~ ^[[:space:]]*# ]] && continue
+    generate_apk_key "$key_name"
+done < "$CONF"
+
+# Generate Ed25519 keypair + Signify 42-byte public key for metadata.1.0.sjson
+REPO_PRIV="$KEY_DIR/repo_ed25519.pem"
+REPO_PUB_DER="$KEY_DIR/repo_ed25519.pub.der"
+REPO_KEYID="$KEY_DIR/repo_signify.keyid"
+REPO_SIGNIFY_PUB="$KEY_DIR/repo_signify.pub"
+
+if [[ ! -f "$REPO_PRIV" || $FORCE -eq 1 ]]; then
+    echo "  [gen]  repo_ed25519 (Signify Ed25519 metadata signing key)"
+    tmp_ed="$(mktemp /dev/shm/repo_ed.XXXXXXXXXX)"
+    openssl genpkey -algorithm ED25519 -out "$tmp_ed"
+    openssl pkey -in "$tmp_ed" -pubout -outform DER -out "$REPO_PUB_DER"
+    if [[ -n "$APP_KEY_PASS" ]]; then
+        password="$APP_KEY_PASS" openssl pkcs8 -topk8 -in "$tmp_ed" \
+            -out "$REPO_PRIV" -passout env:password -scrypt
+    else
+        cp "$tmp_ed" "$REPO_PRIV"
+    fi
+    rm -f "$tmp_ed"
+    chmod 600 "$REPO_PRIV"
+    chmod 644 "$REPO_PUB_DER"
+else
+    echo "  [keep] repo_ed25519"
+    if [[ ! -f "$REPO_PUB_DER" ]]; then
+        if [[ -n "$APP_KEY_PASS" ]]; then
+            password="$APP_KEY_PASS" openssl pkey -in "$REPO_PRIV" -passin env:password \
+                -pubout -outform DER -out "$REPO_PUB_DER"
+        else
+            openssl pkey -in "$REPO_PRIV" -pubout -outform DER -out "$REPO_PUB_DER"
+        fi
+    fi
+fi
+
+# Derive deterministic 8-byte key ID (first 8 bytes of SHA-256 of raw 32-byte Ed25519 pubkey)
+# and 42-byte Signify base64 public key: "Ed" (2) + keyId (8) + rawPubKey (32)
+python3 - "$REPO_PUB_DER" "$REPO_KEYID" "$REPO_SIGNIFY_PUB" <<'PY'
+import base64, hashlib, sys
+
+der_path, keyid_path, pub_path = sys.argv[1], sys.argv[2], sys.argv[3]
+der = open(der_path, "rb").read()
+assert len(der) == 44 and der[:12] == bytes.fromhex("302a300506032b6570032100"), f"Unexpected Ed25519 DER: {len(der)}"
+raw_pub = der[12:]
+key_id = hashlib.sha256(raw_pub).digest()[:8]
+signify_pub = b"Ed" + key_id + raw_pub
+assert len(signify_pub) == 42
+open(keyid_path, "wb").write(key_id)
+open(pub_path, "w", encoding="utf-8").write(base64.b64encode(signify_pub).decode("ascii") + "\n")
+PY
+chmod 644 "$REPO_KEYID" "$REPO_SIGNIFY_PUB"
+
+SIGNIFY_PUB_B64="$(tr -d '\r\n' < "$REPO_SIGNIFY_PUB")"
+
+# Sync Signify public key into packages/apps/AppStore resources
+if [[ -d "$(dirname "$APPSTORE_KEY_XML")" ]]; then
+    cat > "$APPSTORE_KEY_XML" <<EOF
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Auto-generated by script/generate-app-keys. Do not edit by hand. -->
+<resources>
+    <string name="graphium_repo_public_key" translatable="false">$SIGNIFY_PUB_B64</string>
+    <string name="graphium_repo_default_url" translatable="false"></string>
+</resources>
+EOF
+    echo "Updated pinned GraphiumOS Signify public key in $APPSTORE_KEY_XML"
+fi
+
+echo "Done. Per-app keys and Signify Ed25519 repo key are ready in $KEY_DIR."
