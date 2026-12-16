@@ -23,6 +23,13 @@
 #   --brotli-q <1-11>    Brotli compression quality (default: 6)
 #   --allow-downgrade    Allow publishing versionCode <= currently indexed versionCode
 #   --serve              Start script/serve-app-updates.sh after publishing
+#   --no-bump            Do not raise the version of the apps before building them
+#
+# Before it builds, the script raises the version of every app it builds, in the app's manifest:
+#   versionCode  YYMMDDNNN: today's date and a number, 1 more than the app's last one today,
+#                001 on a new day, and always above the version already in the repository.
+#   versionName  1.1.1 -> 1.1.2. The last number goes up; at 9 it goes back to 0 and the number
+#                before it goes up (1.1.9 -> 1.2.0, 1.9.9 -> 2.0.0). A suffix is kept (37.1-x).
 
 set -euo pipefail
 
@@ -42,6 +49,7 @@ CHANGELOG=""
 BROTLI_Q=6
 ALLOW_DOWNGRADE=0
 SERVE_AFTER=0
+BUMP_VERSIONS=1
 REQUESTED=()
 
 while [[ $# -gt 0 ]]; do
@@ -57,8 +65,9 @@ while [[ $# -gt 0 ]]; do
         --brotli-q) BROTLI_Q="$2"; shift 2 ;;
         --allow-downgrade) ALLOW_DOWNGRADE=1; shift ;;
         --serve) SERVE_AFTER=1; shift ;;
+        --no-bump) BUMP_VERSIONS=0; shift ;;
         -h|--help)
-            sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         -*)
@@ -111,6 +120,88 @@ else
         fi
         TARGETS+=("$m")
     done
+fi
+
+# Raise the version of the apps that are built (see the header). Only when building: the APKs
+# of --no-build are already built, with the version they have.
+if [[ $DO_BUILD -eq 1 && $BUMP_VERSIONS -eq 1 ]]; then
+    echo "Raising the versions of ${#TARGETS[@]} app(s)..."
+    BUMP_ARGS=()
+    for m in "${TARGETS[@]}"; do
+        BUMP_ARGS+=("$m|${REG_PKG[$m]}")
+    done
+    python3 - "$ROOT" "$REPO_DIR/metadata.1.0.sjson" "${BUMP_ARGS[@]}" <<'PY'
+import datetime, json, os, re, sys
+
+root, sjson_path, *modules = sys.argv[1:]
+
+published = {}
+if os.path.isfile(sjson_path):
+    try:
+        data = json.loads(open(sjson_path, "rb").read()[:-102].decode("utf-8"))
+        for pkg, container in data.get("packages", {}).items():
+            published[pkg] = max((int(v) for v in container.get("variants", {})), default=0)
+    except Exception as e:
+        sys.stderr.write(f"warning: could not read {sjson_path}: {e}\n")
+
+def manifest_of(mod):
+    candidates = [
+        f"packages/apps/{mod}/AndroidManifest.xml",
+        f"packages/apps/{mod}/app/AndroidManifest.xml",
+        f"vendor/graphium/apps/{mod}/AndroidManifest.xml",
+    ]
+    if mod == "GraphiumAppStore":
+        candidates.append("packages/apps/AppStore/app/src/main/AndroidManifest.xml")
+    for c in candidates:
+        path = os.path.join(root, c)
+        if os.path.isfile(path) and "android:versionCode" in open(path).read():
+            return path
+    return None
+
+def next_name(name):
+    # 1.1.1 -> 1.1.2; 1.1.9 -> 1.2.0; 1.9.9 -> 2.0.0; a suffix such as -graphium is kept.
+    m = re.match(r"^(\d+(?:\.\d+)*)(.*)$", name)
+    if not m:
+        return name
+    parts = [int(x) for x in m.group(1).split(".")]
+    i = len(parts) - 1
+    parts[i] += 1
+    while i > 0 and parts[i] > 9:
+        parts[i] = 0
+        i -= 1
+        parts[i] += 1
+    return ".".join(str(x) for x in parts) + m.group(2)
+
+today = int(datetime.date.today().strftime("%y%m%d"))
+failed = False
+for entry in modules:
+    mod, pkg = entry.split("|")
+    path = manifest_of(mod)
+    if path is None:
+        sys.stderr.write(f"ERROR: no manifest with a versionCode found for {mod}\n")
+        failed = True
+        continue
+    text = open(path).read()
+    code_m = re.search(r'android:versionCode="(\d+)"', text)
+    name_m = re.search(r'android:versionName="([^"]*)"', text)
+    old_code = int(code_m.group(1))
+    # Today's date and a number: one more than the last of today, 001 on a new day.
+    if old_code // 1000 == today:
+        new_code = old_code + 1
+    else:
+        new_code = today * 1000 + 1
+    # Never at or below what is already published or what the app has.
+    new_code = max(new_code, old_code + 1, published.get(pkg, 0) + 1)
+    text = text.replace(code_m.group(0), f'android:versionCode="{new_code}"', 1)
+    old_name = new_name = "-"
+    if name_m:
+        old_name = name_m.group(1)
+        new_name = next_name(old_name)
+        text = text.replace(name_m.group(0), f'android:versionName="{new_name}"', 1)
+    open(path, "w").write(text)
+    print(f"  {mod}: {old_name} ({old_code}) -> {new_name} ({new_code})  [{os.path.relpath(path, root)}]")
+sys.exit(1 if failed else 0)
+PY
 fi
 
 # Decrypt per-app keys into /dev/shm
