@@ -90,17 +90,21 @@ release_ask() {
         if (( ${#avail[@]} > 5 )); then
             start=$(( ${#avail[@]} - 5 ))
         fi
-        for b in "${avail[@]:$start}"; do
-            echo "   releases/$b"
+        local shown=("${avail[@]:$start}") n=0
+        for b in "${shown[@]}"; do
+            n=$((n + 1))
+            echo "   $n) releases/$b"
         done
 
         while true; do
-            read -rp "Previous build for delta [Enter = $default_prev, 'none' or '-' = no delta]: " RELEASE_PREV || exit 1
+            read -rp "Previous build for delta [Enter = $default_prev , 1-${#shown[@]} = list number, 'none'/'no-delta'/'-' = no delta]: " RELEASE_PREV || exit 1
             RELEASE_PREV="${RELEASE_PREV#"${RELEASE_PREV%%[![:space:]]*}"}"
             RELEASE_PREV="${RELEASE_PREV%"${RELEASE_PREV##*[![:space:]]}"}"
             if [[ -z $RELEASE_PREV ]]; then
                 RELEASE_PREV=$default_prev
-            elif [[ ${RELEASE_PREV,,} == "none" || ${RELEASE_PREV,,} == "no" || ${RELEASE_PREV,,} == "n" || $RELEASE_PREV == "-" ]]; then
+            elif [[ $RELEASE_PREV =~ ^[0-9]+$ ]] && (( RELEASE_PREV >= 1 && RELEASE_PREV <= ${#shown[@]} )); then
+                RELEASE_PREV=${shown[RELEASE_PREV-1]}
+            elif [[ ${RELEASE_PREV,,} == "none" || ${RELEASE_PREV,,} == "no-delta" || ${RELEASE_PREV,,} == "no" || ${RELEASE_PREV,,} == "n" || $RELEASE_PREV == "-" ]]; then
                 RELEASE_PREV=""
             fi
             if [[ -z $RELEASE_PREV || -f releases/$RELEASE_PREV/$RELEASE_DEVICE-target_files.zip ]]; then
