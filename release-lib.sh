@@ -19,6 +19,7 @@ RELEASE_PREV=""
 RELEASE_PASS=""     # passphrase of the signing keys
 RELEASE_SSH_PASS="" # passphrase of keys/<device>/id_ed25519 (the same unless it asked for another)
 RELEASE_ASKPASS=""
+export TMPDIR=/media/jittu/GOS/tmp
 
 _release_cleanup() {
     [[ -n $RELEASE_ASKPASS ]] && rm -f "$RELEASE_ASKPASS"
